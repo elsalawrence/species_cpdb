@@ -30,7 +30,7 @@ def _cmd_build_db(args):
     orth = load_orthologs(args.orthologs) if args.orthologs else None
     summary = build_cross_species_db(
         args.cpdb_dir, args.out, orthologs=orth, species=args.species, confidence=args.confidence,
-        orthologs_source=args.orthologs_source,
+        orthologs_source=args.orthologs_source, include_human=args.include_human,
         restrict_to_orthologs=not args.keep_all, keep_human_only=args.keep_human_only,
     )
     print(summary)
@@ -149,7 +149,10 @@ def main(argv=None):
     bd.add_argument("--cpdb-dir", required=True, help="dir with the released CellPhoneDB *_input.csv files")
     bd.add_argument("--out", required=True, help="output db directory")
     bd.add_argument("--species", nargs="+", default=["human", "rat"],
-                    help="species to include, e.g. --species human mouse (human is always added)")
+                    help="species to include, in any combination, e.g. --species mouse rat "
+                         "(human is NOT added unless you list it or pass --include-human)")
+    bd.add_argument("--include-human", action="store_true",
+                    help="also include human, whether or not it is in --species")
     bd.add_argument("--confidence", default="orthology", choices=["orthology", "interface"],
                     help="cross-species confidence model")
     bd.add_argument("--orthologs", help="ortholog CSV (overrides --orthologs-source)")
