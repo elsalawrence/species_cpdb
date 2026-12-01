@@ -210,6 +210,13 @@ Colab ships with and break the `google-colab` package:
 !pip install -q "species_cpdb[structure]" "pandas==$(python -c 'import pandas; print(pandas.__version__)')"
 ```
 
+Until the first PyPI release, install straight from GitHub instead of uploading a
+wheel to the runtime (uploaded files are lost whenever the runtime restarts):
+
+```python
+!pip install -q "species_cpdb[structure] @ git+https://github.com/elsalawrence/species_cpdb@main" "pandas==2.2.3"
+```
+
 *Or fold elsewhere and feed results in*:
 
 ```python
