@@ -95,7 +95,20 @@ def fetch_ensembl_orthologs(
             query = _QUERY_TEMPLATE.format(stem=stem, filter=filt)
             resp = requests.post(_BIOMART_URL, data={"query": query}, timeout=timeout)
             resp.raise_for_status()
+            # BioMart reports its own errors with HTTP 200 and an error body, so
+            # raise_for_status() passes and the message would otherwise surface
+            # as an unrelated pandas "Length mismatch" on the columns assignment.
+            head = resp.text[:400].strip()
+            if head.startswith("Query ERROR") or "Exception" in head.split("\n", 1)[0]:
+                raise RuntimeError(
+                    f"Ensembl BioMart rejected the query for {sp!r} "
+                    f"(homolog stem {stem!r}): {head.splitlines()[0]}")
             raw = pd.read_csv(io.StringIO(resp.text), sep="\t")
+            if raw.shape[1] != 4:
+                raise RuntimeError(
+                    f"expected 4 columns from BioMart for {sp!r}, got {raw.shape[1]} "
+                    f"({list(raw.columns)[:4]}). Check the ensembl_homolog stem "
+                    f"{stem!r} is still valid in the current Ensembl release.")
             raw.columns = ["human_symbol", "target_symbol", "orthology_type", "pct_identity"]
             raw = raw.dropna(subset=["human_symbol", "target_symbol"])
             raw = raw[raw["target_symbol"].astype(str) != ""].copy()
@@ -110,27 +123,33 @@ def fetch_ensembl_orthologs(
     return df
 
 
-def merge_species_counts(human_adata, rat_adata, human_var_is_symbol: bool = True,
-                         rat_var_is_symbol: bool = True):
-    """Merge separate human and rat AnnData objects into one two-species object.
+def merge_species_counts(first_adata, second_adata, species=("human", "rat")):
+    """Merge two single-species AnnData objects into one two-species object.
 
-    Prefixes human genes with ``hsa:`` and rat genes with ``rno:`` and takes the
-    outer union of features (a human cell has 0 for every ``rno:`` gene and vice
-    versa). Both inputs must already share a normalised (unscaled) representation
-    in ``.X`` and carry a common ``.obs`` schema (at least the label column you
-    intend to pass to :func:`species_cpdb.run.run_analysis`).
+    Prefixes each object's genes with its species code and takes the outer union
+    of features (a cell of one species has 0 for every gene of the other). Both
+    inputs must already share a normalised (unscaled) representation in ``.X``
+    and carry a common ``.obs`` schema (at least the label column you intend to
+    pass to :func:`species_cpdb.run.run_analysis`).
 
-    Use this to build the input for real data where human and rat reads were
-    quantified against their own references.
+    Use this for real data where each species' reads were quantified against its
+    own reference. ``species`` is the pair, in the order the objects are given,
+    and needs no human: ``species=("mouse", "rat")`` is fine.
+
+    ``var_names`` must already be gene **symbols** matching the database (the
+    same symbols the ortholog table uses). Convert Ensembl ids first -- this
+    function prefixes whatever it is given, and ids would silently match nothing.
     """
     import anndata as ad
-    import numpy as np
     from ._namespace import add_prefix
 
-    h = human_adata.copy()
-    r = rat_adata.copy()
-    h.var_names = [add_prefix(str(g), "human") for g in h.var_names]
-    r.var_names = [add_prefix(str(g), "rat") for g in r.var_names]
-    merged = ad.concat([h, r], join="outer", axis=0, fill_value=0.0)
-    merged.obs = pd.concat([h.obs, r.obs], axis=0)
+    sp_a, sp_b = species
+    if sp_a == sp_b:
+        raise ValueError(f"both objects are {sp_a!r}; merging needs two different species.")
+    a = first_adata.copy()
+    b = second_adata.copy()
+    a.var_names = [add_prefix(str(g), sp_a) for g in a.var_names]
+    b.var_names = [add_prefix(str(g), sp_b) for g in b.var_names]
+    merged = ad.concat([a, b], join="outer", axis=0, fill_value=0.0)
+    merged.obs = pd.concat([a.obs, b.obs], axis=0)
     return merged

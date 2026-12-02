@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import os
+import warnings
 from dataclasses import dataclass
 
 import numpy as np
@@ -46,7 +47,22 @@ class CpdbResult:
             f"{a}|{b}": c
             for a, b, c in zip(self.meta["partner_a_id"], self.meta["partner_b_id"], self.meta["confidence"])
         }
-        pv["confidence"] = key.map(conf_map).fillna(1.0)
+        # A miss leaves NaN rather than 1.0: these are *predicted* cross-species
+        # pairs, so an unknown confidence must not be the highest one, silently
+        # ranking an unjoined prediction above a measured human interaction.
+        # NaN also sorts last in weighted_score. A native within-human pair is
+        # the one safe default, since the reference interactome is human.
+        conf = key.map(conf_map)
+        native = pv["species_a"].eq("human") & pv["species_b"].eq("human")
+        conf = conf.where(~(conf.isna() & native), 1.0)
+        n_missing = int(conf.isna().sum())
+        if n_missing:
+            warnings.warn(
+                f"no confidence for {n_missing} of {len(conf)} interactions: their partner ids "
+                "did not match interaction_meta.csv (a CellPhoneDB partner-naming change, or a "
+                "sidecar from a different database build). Those rows get confidence NaN and "
+                "sort last; check that db_zip and interaction_meta.csv came from the same build.")
+        pv["confidence"] = conf
         # member genes ('ssc:TGFB1->hsa:TGFBR1+hsa:TGFBR2'): complexes are named in
         # CellPhoneDB's output, but folding / sequence lookup needs the subunits
         if "interactors" in self.meta.columns:
