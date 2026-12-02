@@ -289,6 +289,61 @@ def test_keep_human_only_needs_human(tmp_path):
                                keep_human_only=True)
 
 
+def test_microenvironments_survive_many_labels():
+    """Many labels -> every mean fraction under presence_threshold, but no crash."""
+    import warnings
+    import numpy as np
+    import anndata as ad
+    from species_cpdb.spatial import build_microenvironments
+
+    n = 40                                   # e.g. 20 cell types x 2 species
+    adata = ad.AnnData(X=np.zeros((n, 2)))
+    adata.obs["label"] = [f"human_ct{i}" for i in range(n)]
+    adata.obsm["spatial"] = np.random.default_rng(0).random((n, 2))
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        me = build_microenvironments(adata, radius=5.0, n_niches=3)   # radius covers all
+    assert any("presence_threshold" in str(w.message) for w in caught)
+    # no label is dropped: CellPhoneDB ignores any cell type with no microenvironment
+    assert set(me["cell_type"]) == set(adata.obs["label"])
+    assert list(me.columns) == ["cell_type", "microenvironment"]
+
+
+def test_empty_neighborhood_result_is_empty_not_an_error():
+    """Scoring nothing is a real answer, not a KeyError."""
+    import pandas as pd
+    from species_cpdb.neighborhood import NeighborhoodResult, HIT_COLUMNS, empty_hits
+
+    res = NeighborhoodResult(hits_long=pd.DataFrame([]))
+    hits = res.cross_species_hits()
+    assert hits.empty and list(hits.columns) == HIT_COLUMNS
+
+    # the same table flows into the plotting path without blowing up on a column
+    from species_cpdb.plotting import _long_table, dotplot
+
+    assert _long_table(res, 0.05, True).empty
+    with pytest.raises(ValueError, match="No interactions to plot"):
+        dotplot(res)
+    assert empty_hits().dtypes["pvalue"] == float
+
+
+def test_neighborhood_min_edges_filters_to_empty(tmp_path):
+    """An end-to-end run where min_edges excludes everything returns empty hits."""
+    from species_cpdb.database import build_cross_species_db
+    from species_cpdb.synthetic import make_synthetic
+    from species_cpdb.neighborhood import neighborhood_ligrec, HIT_COLUMNS
+    import pandas as pd
+
+    db = build_cross_species_db(CPDB_DIR, str(tmp_path / "xdb"), species=["human", "rat"])
+    units = make_synthetic(seed=0, grid=14)
+    meta = pd.read_csv(os.path.join(str(tmp_path / "xdb"), "interaction_meta.csv"))
+
+    res = neighborhood_ligrec(units, meta, radius=1.5, iterations=20, min_edges=10**9)
+    assert res.hits_long.empty and list(res.hits_long.columns) == HIT_COLUMNS
+    assert res.cross_species_hits().empty
+
+
 def test_real_ensembl_orthologs_bundled():
     """The bundled real Ensembl ortholog table covers many species and genes."""
     from species_cpdb.database import load_orthologs
