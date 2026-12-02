@@ -222,6 +222,71 @@ def test_multi_species_db(tmp_path):
     assert "pig->rhesus" in dirs and "rhesus->pig" in dirs
 
 
+def test_db_without_human(tmp_path):
+    """A db for two model organisms: mouse ligand -> rat receptor, no human rows."""
+    import pandas as pd
+    from species_cpdb.database import build_cross_species_db
+
+    db = build_cross_species_db(CPDB_DIR, str(tmp_path / "mr"), species=["mouse", "rat"])
+    assert db["species"] == ["mouse", "rat"] and db["cross_species_interactions"] > 0
+    meta = pd.read_csv(os.path.join(str(tmp_path / "mr"), "interaction_meta.csv"))
+
+    # both directions are present, and human appears nowhere
+    dirs = set(meta["species_a"] + "->" + meta["species_b"])
+    assert dirs == {"mouse->rat", "rat->mouse", "mouse->mouse", "rat->rat"}
+    assert not meta["partner_a_id"].str.contains("hsa").any()
+    assert not meta["partner_b_id"].str.contains("hsa").any()
+    genes = pd.read_csv(os.path.join(str(tmp_path / "mr"), "gene_input.csv"))
+    assert not genes["gene_name"].str.startswith("hsa:").any()
+
+    # include_human puts it back
+    both = build_cross_species_db(CPDB_DIR, str(tmp_path / "mrh"), species=["mouse", "rat"],
+                                  include_human=True)
+    assert both["species"] == ["human", "mouse", "rat"]
+
+
+def test_cross_species_confidence_is_transitive():
+    """Neither partner native -> the two divergences compound, rather than min()."""
+    from species_cpdb.confidence import get_confidence
+
+    model = get_confidence("orthology")
+    # same species: the weaker partner sets it (they coevolved)
+    assert model.combine(0.9, 0.8, "mouse", "mouse") == pytest.approx(0.8)
+    # one side human (score 1.0): unchanged from the old min() behaviour
+    assert model.combine(1.0, 0.8, "human", "rat") == pytest.approx(0.8)
+    assert model.combine(0.8, 1.0, "rat", "human") == pytest.approx(0.8)
+    # neither native: strictly less confident than either alone
+    combined = model.combine(0.9, 0.8, "mouse", "rat")
+    assert combined == pytest.approx(0.72)
+    assert combined < min(0.9, 0.8)
+
+
+def test_mouse_in_rat_end_to_end(tmp_path):
+    """A mouse graft in a rat host runs the whole pipeline with no human anywhere."""
+    import pandas as pd
+    from species_cpdb.database import build_cross_species_db
+    from species_cpdb.synthetic import make_synthetic
+    from species_cpdb.run import analyze_spatial
+
+    adata = make_synthetic(seed=0, grid=22, host="rat", graft="mouse")
+    assert set(adata.obs["species"]) == {"mouse", "rat"}
+    assert not any(str(g).startswith("hsa:") for g in adata.var_names)
+
+    db = build_cross_species_db(CPDB_DIR, str(tmp_path / "mr"), species=["mouse", "rat"])
+    res = analyze_spatial(adata, db_zip=db["db_zip"], out_dir=str(tmp_path / "run"),
+                          engine="neighborhood", radius=1.5, iterations=80, seed=1)
+    hits = res.cross_species_hits(pvalue=0.05)
+    assert len(hits) > 0
+    assert set(hits["direction"]) <= {"mouse->rat", "rat->mouse"}
+    assert (hits["confidence"] <= 1.0).all() and (hits["confidence"] > 0).all()
+
+
+def test_keep_human_only_needs_human(tmp_path):
+    from species_cpdb.database import build_cross_species_db
+
+    with pytest.raises(ValueError, match="keep_human_only"):
+        build_cross_species_db(CPDB_DIR, str(tmp_path / "x"), species=["mouse", "rat"],
+                               keep_human_only=True)
 def test_microenvironments_survive_many_labels():
     """Many labels -> every mean fraction under presence_threshold, but no crash."""
     import warnings

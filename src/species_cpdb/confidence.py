@@ -60,6 +60,28 @@ class ConfidenceModel:
         """
         raise NotImplementedError
 
+    def combine(self, score_a: float, score_b: float, species_a: str, species_b: str) -> float:
+        """Fold the two partner scores into one confidence for the interaction.
+
+        Both partner scores are conservation *relative to human*, because that
+        is the species the interaction was curated in. How they combine depends
+        on whether the two partners are in the same species:
+
+        * **Same species** (``mmu:A - mmu:B``, ``hsa:A - hsa:B``): the two
+          proteins evolved together, so the weaker partner sets the confidence
+          -- ``min``.
+        * **Different species** (``mmu:A - rno:B``): each partner diverged from
+          the human pair independently, so the uncertainties compound --
+          ``score_a * score_b``. When one side *is* human its score is 1.0 and
+          this reduces to the other partner's score, exactly as before.
+
+        The product is a deliberately conservative transitive estimate: we never
+        measure mouse-vs-rat identity directly, only each one against human.
+        """
+        if species_a == species_b:
+            return min(score_a, score_b)
+        return float(score_a) * float(score_b)
+
 
 class OrthologyConfidence(ConfidenceModel):
     name = "orthology"
