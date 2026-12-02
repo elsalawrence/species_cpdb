@@ -342,6 +342,117 @@ def test_neighborhood_min_edges_filters_to_empty(tmp_path):
     assert res.cross_species_hits().empty
 
 
+def test_unjoinable_confidence_is_nan_not_one():
+    """A failed confidence join must not look like maximum confidence."""
+    import warnings
+    import numpy as np
+    import pandas as pd
+    from species_cpdb.run import CpdbResult
+
+    pvalues = pd.DataFrame({
+        "interacting_pair": ["a", "b"],
+        "partner_a": ["simple:rno_P01137", "simple:hsa_P01137"],
+        "partner_b": ["simple:hsa_P37173", "simple:hsa_P37173"],
+        "human_fib|rat_fib": [0.01, 0.02],
+    })
+    # a sidecar from a different build: none of the partner ids match
+    meta = pd.DataFrame({"partner_a_id": ["xxx"], "partner_b_id": ["yyy"],
+                         "confidence": [0.9], "interactors": ["x->y"]})
+    res = CpdbResult(means=pvalues, pvalues=pvalues, significant_means=None,
+                     deconvoluted=None, meta=meta, raw={})
+
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        pv = res.annotate()
+    assert any("no confidence for" in str(w.message) for w in caught)
+    # cross-species row: unknown, not 1.0.  within-human row: native, so 1.0
+    assert np.isnan(pv.loc[0, "confidence"])
+    assert pv.loc[1, "confidence"] == 1.0
+
+
+def test_alignment_matches_reference_implementation():
+    """The vectorised DP gives exactly the cell-by-cell recurrence's answer."""
+    import random
+    import numpy as np
+    from species_cpdb.interface import _needleman_wunsch
+
+    def reference(a, b, match=1, mismatch=-1, gap=-2):
+        n, m = len(a), len(b)
+        s = np.zeros((n + 1, m + 1))
+        s[:, 0] = np.arange(n + 1) * gap
+        s[0, :] = np.arange(m + 1) * gap
+        for i in range(1, n + 1):
+            for j in range(1, m + 1):
+                s[i, j] = max(s[i - 1, j - 1] + (match if a[i - 1] == b[j - 1] else mismatch),
+                              s[i - 1, j] + gap, s[i, j - 1] + gap)
+        return s[n, m]
+
+    rng = random.Random(0)
+    aa = "ACDEFGHIKLMNPQRSTVWY"
+    for _ in range(25):
+        a = "".join(rng.choice(aa) for _ in range(rng.randint(1, 40)))
+        b = list(a)                                   # ortholog-like: a few substitutions
+        for _ in range(rng.randint(0, 5)):
+            b[rng.randrange(len(b))] = rng.choice(aa)
+        b = "".join(b)
+        ali_a, ali_b = _needleman_wunsch(a, b)
+        assert len(ali_a) == len(ali_b)
+        assert ali_a.replace("-", "") == a and ali_b.replace("-", "") == b
+        scored = sum(1 if x == y else -1 for x, y in zip(ali_a, ali_b) if "-" not in (x, y))
+        gaps = sum(1 for x, y in zip(ali_a, ali_b) if "-" in (x, y))
+        assert scored + gaps * -2 == reference(a, b)
+
+
+def test_pseudocells_are_sparse():
+    """The deconvolved matrix stays sparse: each row is one species' genes only."""
+    import scipy.sparse as sp_sparse
+    from species_cpdb.synthetic import make_synthetic_visium_v1
+    from species_cpdb.preprocess import deconvolve_to_pseudocells
+
+    spot, ab, sig, cts = make_synthetic_visium_v1(seed=0, grid=12)
+    units = deconvolve_to_pseudocells(spot, ab, sig, cts, min_abundance=0.1)
+    assert sp_sparse.issparse(units.X)
+    # a unit never carries the other species' genes, so well under half is filled
+    assert units.X.nnz < 0.5 * units.n_obs * units.n_vars
+    assert units.n_obs > 0 and (units.X.sum() > 0)
+
+
+def test_biomart_error_body_is_reported(monkeypatch):
+    """BioMart answers its own errors with HTTP 200; say so, don't fail in pandas."""
+    import requests
+    from species_cpdb import orthology
+
+    class FakeResp:
+        text = "Query ERROR: caught BioMart::Exception::Usage: Filter not found\n"
+
+        def raise_for_status(self):
+            return None
+
+    monkeypatch.setattr(requests, "post", lambda *a, **k: FakeResp())
+    with pytest.raises(RuntimeError, match="BioMart rejected the query"):
+        orthology.fetch_ensembl_orthologs(species=["pig"], genes=["ENSG00000105329"])
+
+
+def test_merge_species_counts_without_human():
+    """Merging is a two-species operation, not a human-and-other one."""
+    import numpy as np
+    import anndata as ad
+    from species_cpdb.orthology import merge_species_counts
+
+    m = ad.AnnData(X=np.ones((3, 2)))
+    m.var_names = ["Ccl2", "Ccr2"]
+    m.obs["label"] = ["mouse_mac"] * 3
+    r = ad.AnnData(X=np.ones((2, 2)))
+    r.var_names = ["Ccl2", "Ccr2"]
+    r.obs["label"] = ["rat_fib"] * 2
+
+    merged = merge_species_counts(m, r, species=("mouse", "rat"))
+    assert set(merged.var_names) == {"mmu:Ccl2", "mmu:Ccr2", "rno:Ccl2", "rno:Ccr2"}
+    assert merged.n_obs == 5
+    with pytest.raises(ValueError, match="two different species"):
+        merge_species_counts(m, r, species=("rat", "rat"))
+
+
 def test_real_ensembl_orthologs_bundled():
     """The bundled real Ensembl ortholog table covers many species and genes."""
     from species_cpdb.database import load_orthologs

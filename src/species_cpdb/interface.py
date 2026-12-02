@@ -28,16 +28,36 @@ import pandas as pd
 # --- pure alignment + interface scoring (no external deps) ----------------
 
 def _needleman_wunsch(a: str, b: str, match: int = 1, mismatch: int = -1, gap: int = -2):
-    """Global alignment; returns two gap-padded strings. Fine for orthologs."""
+    """Global alignment; returns two gap-padded strings. Fine for orthologs.
+
+    One vectorised pass per row rather than a Python loop per cell: a 1,000 x
+    1,000 alignment is 1,000 numpy operations instead of 1,000,000 interpreted
+    ones, which is what makes :func:`build_interface_table` usable over a whole
+    interactome. The scores are identical to the cell-by-cell recurrence.
+
+    The left-gap term ``score[i, j-1] + gap`` is the only one that depends on
+    the cell to its left, so it cannot be computed elementwise. Writing
+    ``v_k`` for the best score reachable at column ``k`` without using a left
+    gap, ``score[i, j] = max_{k<=j} (v_k + (j-k)*gap)``, and pulling out the
+    ``j*gap`` turns that into a running maximum of ``v_k - k*gap`` -- one
+    ``np.maximum.accumulate`` per row.
+    """
     n, m = len(a), len(b)
+    bb = np.frombuffer(b.encode("ascii", "replace"), dtype=np.uint8)
     score = np.zeros((n + 1, m + 1))
     score[:, 0] = np.arange(n + 1) * gap
     score[0, :] = np.arange(m + 1) * gap
+    cols = np.arange(m + 1)
     for i in range(1, n + 1):
+        prev = score[i - 1]
         ai = a[i - 1]
-        for j in range(1, m + 1):
-            diag = score[i - 1, j - 1] + (match if ai == b[j - 1] else mismatch)
-            score[i, j] = max(diag, score[i - 1, j] + gap, score[i, j - 1] + gap)
+        # best score at each column ignoring left gaps: diagonal vs up
+        sub = np.where(bb == ord(ai), match, mismatch)
+        v = np.empty(m + 1)
+        v[0] = score[i, 0]                       # the row's left edge, i*gap
+        v[1:] = np.maximum(prev[:-1] + sub, prev[1:] + gap)
+        # then allow any run of left gaps: running max of (v_k - k*gap)
+        score[i] = np.maximum.accumulate(v - cols * gap) + cols * gap
     # traceback
     ai, bj = [], []
     i, j = n, m
