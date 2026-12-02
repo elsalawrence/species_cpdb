@@ -112,7 +112,13 @@ def deconvolve_to_pseudocells(
             var_names.append(name)
 
     coords = np.asarray(spot_adata[spots].obsm[spatial_key])
-    rows, obs_records, row_coords = [], [], []
+    obs_records, row_coords = [], []
+    # Accumulate COO triplets rather than a dense row per pseudo-cell: each row
+    # is zero outside its own species' gene block, so a real section (4k spots x
+    # 12 cell types x a 10k-gene signature) would otherwise hold ~3.8 GB of
+    # mostly structural zeros before the AnnData is even written.
+    data_parts, row_parts, col_parts = [], [], []
+    n_rows = 0
 
     for sp in species_list:
         C = [c for c in signature.index if celltype_species.get(c) == sp and c in abundance.columns]
@@ -125,7 +131,7 @@ def deconvolve_to_pseudocells(
         denom = A @ S                                             # n_spots x m
         denom_safe = np.where(denom > 0, denom, 1.0)
         Gpref = [add_prefix(g, sp) for g in G]
-        col_idx = [var_pos[gp] for gp in Gpref]
+        col_idx = np.asarray([var_pos[gp] for gp in Gpref])
 
         for si in range(len(spots)):
             for ci, c in enumerate(C):
@@ -134,9 +140,12 @@ def deconvolve_to_pseudocells(
                 # share of observed expression attributed to this cell type
                 share = (A[si, ci] * S[ci, :]) / denom_safe[si, :]
                 attr = share * O[si, :]
-                row = np.zeros(len(var_names))
-                row[col_idx] = attr
-                rows.append(row)
+                nz = np.flatnonzero(attr)
+                if len(nz):
+                    data_parts.append(attr[nz])
+                    col_parts.append(col_idx[nz])
+                    row_parts.append(np.full(len(nz), n_rows))
+                n_rows += 1
                 # cell-type keys may already encode species (e.g. 'human_fibroblast')
                 label = c if str(c).startswith(f"{sp}_") else f"{sp}_{c}"
                 rec = {"label": label, "cell_type": c, "species": sp, "spot": spots[si],
@@ -147,7 +156,14 @@ def deconvolve_to_pseudocells(
                 obs_records.append(rec)
                 row_coords.append(coords[si])
 
-    units = ad.AnnData(X=np.array(rows))
+    if data_parts:
+        X_out = sp_sparse.coo_matrix(
+            (np.concatenate(data_parts),
+             (np.concatenate(row_parts), np.concatenate(col_parts))),
+            shape=(n_rows, len(var_names)), dtype=np.float64).tocsr()
+    else:
+        X_out = sp_sparse.csr_matrix((n_rows, len(var_names)), dtype=np.float64)
+    units = ad.AnnData(X=X_out)
     units.var_names = var_names
     units.obs = pd.DataFrame(obs_records).reset_index(drop=True)
     units.obs_names = [f"{r['spot']}::{r['label']}" for r in obs_records]
@@ -163,13 +179,15 @@ def cells_as_units(
     species,
     spatial_key: str = "spatial",
     var_is_prefixed: bool = False,
-    carry_obs: list[str] | None = None,
 ) -> ad.AnnData:
     """Single-cell platforms (Xenium/MERFISH/CosMx): one cell = one unit.
 
     ``species`` is either an ``obs`` column name holding 'human'/'rat' per cell,
     or a dict mapping cell type -> species. Genes are prefixed per the cell's
     species unless ``var_is_prefixed`` (already ``hsa:``/``rno:``).
+
+    Every ``obs`` column is carried over (one cell in, one unit out), so unlike
+    :func:`from_bin2cell` there is nothing to select with a ``carry_obs``.
     """
     units = adata.copy()
     if isinstance(species, str):
