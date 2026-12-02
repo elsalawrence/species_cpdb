@@ -27,6 +27,27 @@ import pandas as pd
 from .spatial import radius_neighbors
 
 
+# Columns of ``hits_long``, named up front so a run that scores nothing still
+# returns a usable (empty) table rather than a column-less DataFrame.
+HIT_COLUMNS = [
+    "interacting_pair", "cell_pair", "pvalue", "mean", "n_edges",
+    "species_a", "species_b", "cross_species", "direction", "confidence",
+    "weighted_score",
+]
+
+
+def empty_hits() -> pd.DataFrame:
+    """An empty ``hits_long``/hits table with the right columns and dtypes."""
+    return pd.DataFrame({
+        "interacting_pair": pd.Series(dtype=str), "cell_pair": pd.Series(dtype=str),
+        "pvalue": pd.Series(dtype=float), "mean": pd.Series(dtype=float),
+        "n_edges": pd.Series(dtype=int),
+        "species_a": pd.Series(dtype=str), "species_b": pd.Series(dtype=str),
+        "cross_species": pd.Series(dtype=bool), "direction": pd.Series(dtype=str),
+        "confidence": pd.Series(dtype=float), "weighted_score": pd.Series(dtype=float),
+    })
+
+
 @dataclass
 class NeighborhoodResult:
     hits_long: pd.DataFrame     # every tested interaction x cell-pair (with pvalue, mean)
@@ -34,6 +55,10 @@ class NeighborhoodResult:
 
     def cross_species_hits(self, pvalue: float = 0.05, cross_only: bool = True) -> pd.DataFrame:
         df = self.hits_long
+        # No interaction was scored (every cell-pair under min_edges, or no
+        # database gene measured). That is a real, empty answer, not an error.
+        if df.empty:
+            return empty_hits()
         out = df[df["pvalue"] <= pvalue]
         if cross_only:
             out = out[out["cross_species"]]
@@ -147,10 +172,11 @@ def neighborhood_ligrec(
                 "confidence": float(rec.confidence),
             })
 
+    if not rows:
+        return NeighborhoodResult(hits_long=empty_hits(), units=units)
     hits = pd.DataFrame(rows)
-    if len(hits):
-        hits["weighted_score"] = -np.log10(hits["pvalue"].clip(lower=1.0 / (iterations + 1))) * hits["confidence"]
-    return NeighborhoodResult(hits_long=hits, units=units)
+    hits["weighted_score"] = -np.log10(hits["pvalue"].clip(lower=1.0 / (iterations + 1))) * hits["confidence"]
+    return NeighborhoodResult(hits_long=hits[HIT_COLUMNS], units=units)
 
 
 def _dense_cols(X, cols):
