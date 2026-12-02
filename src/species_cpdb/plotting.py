@@ -18,8 +18,12 @@ def _long_table(result, pvalue: float, cross_only: bool) -> pd.DataFrame:
     # NeighborhoodResult (has a precomputed long table) or a raw long DataFrame
     if hasattr(result, "hits_long"):
         long = result.hits_long.copy()
+        if long.empty:   # nothing scored: let dotplot report it, don't KeyError
+            return long
         return long[long["cross_species"]].copy() if cross_only else long
     if isinstance(result, pd.DataFrame):
+        if result.empty:
+            return result.copy()
         return result[result["cross_species"]].copy() if cross_only else result.copy()
     # CpdbResult: build the long table from its wide means/pvalues
     pv = result.annotate()

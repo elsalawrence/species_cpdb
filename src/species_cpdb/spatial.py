@@ -18,6 +18,8 @@ cross-species database, is what surfaces cross-border interactions.
 """
 from __future__ import annotations
 
+import warnings
+
 import numpy as np
 import pandas as pd
 from scipy.spatial import cKDTree
@@ -91,7 +93,16 @@ def build_microenvironments(
         for lab in present:
             rows.append({"cell_type": lab, "microenvironment": f"niche_{k}"})
 
-    me = pd.DataFrame(rows).drop_duplicates()
+    # Name the columns explicitly: with many labels (say 20 cell types x 2
+    # species) every mean fraction can fall below presence_threshold, leaving
+    # `rows` empty, and a column-less frame would break the recovery below.
+    if not rows:
+        warnings.warn(
+            f"no label reached presence_threshold={presence_threshold} in any of the "
+            f"{n_niches} niches ({len(categories)} labels, so the mean fraction per "
+            "label is small); every label falls back to its dominant niche. Lower "
+            "presence_threshold or reduce n_niches for a more selective gating.")
+    me = pd.DataFrame(rows, columns=["cell_type", "microenvironment"]).drop_duplicates()
     # every label must appear in >=1 microenvironment or CellPhoneDB drops it;
     # attach any orphan label to its single most-common niche.
     missing = set(categories) - set(me.cell_type)
