@@ -1,0 +1,87 @@
+name: tests
+
+on:
+  push:
+    branches: ["**"]
+  pull_request:
+
+# A new push to the same branch cancels the run already in flight.
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CPDB_VERSION: v5.0.0
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false        # one Python version failing shouldn't hide the others
+      matrix:
+        python-version: ["3.10", "3.11", "3.12"]
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+
+      # Install the BUILT WHEEL, not the source tree: that is how a user gets
+      # this package, and it is the only way to catch a bundled data file
+      # missing from package-data (the ortholog tables and example sequences
+      # are loaded through importlib.resources, so they must ship inside it).
+      - name: Build and install the wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build --wheel
+          python -m pip install "$(ls dist/*.whl)[structure,orthology,dev]"
+
+      - name: Check the bundled data files shipped
+        run: |
+          python - <<'PY'
+          from importlib import resources
+          need = ["ortholog_seed.csv", "orthologs_ensembl.csv",
+                  "interface_seed.csv", "example_sequences.json"]
+          missing = [f for f in need
+                     if not resources.files("species_cpdb.data").joinpath(f).is_file()]
+          assert not missing, f"not bundled in the wheel: {missing}"
+          print("bundled data files present:", ", ".join(need))
+          PY
+
+      # The CellPhoneDB reference db is ~15 MB and gitignored. Most of the suite
+      # skips without it, so a run that failed to fetch it would go green while
+      # testing almost nothing -- hence the explicit check below.
+      - name: Cache the CellPhoneDB reference database
+        id: cpdb-cache
+        uses: actions/cache@v4
+        with:
+          path: data/cpdb
+          key: cpdb-${{ env.CPDB_VERSION }}
+
+      - name: Download the CellPhoneDB reference database
+        if: steps.cpdb-cache.outputs.cache-hit != 'true'
+        run: |
+          python -c "from cellphonedb.utils import db_utils; db_utils.download_database('data/cpdb', '${{ env.CPDB_VERSION }}')"
+
+      - name: Fail if the reference database is missing
+        run: test -f data/cpdb/interaction_input.csv
+
+      # -rs lists any skipped test with its reason, so a silently shrinking
+      # suite is visible in the log rather than hidden behind a green tick.
+      - name: Run the tests
+        run: pytest -q -rs
+
+      - name: Run the quickstart end to end
+        if: matrix.python-version == '3.12'
+        run: python examples/quickstart.py
+
+      - name: Upload the quickstart output
+        if: matrix.python-version == '3.12'
+        uses: actions/upload-artifact@v4
+        with:
+          name: quickstart-output
+          path: examples/out/
+          if-no-files-found: error
