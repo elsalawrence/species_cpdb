@@ -1,4 +1,4 @@
-"""Synthetic Visium-like spatial data for a human-in-rat cardiac xenograft.
+"""Synthetic Visium-like spatial data for a two-species cardiac xenograft.
 
 Generates an AnnData that mimics what you'd have *after* cell2location: spots
 on a grid, a species label per spot, a (dominant) cell-type label, spatial
@@ -26,9 +26,9 @@ import anndata as ad
 from ._namespace import add_prefix
 from .database import load_orthologs
 
-# Role-based expression programs (genes are bare *human* symbols; the host
-# species' orthologous symbols are substituted per its ortholog map). The graft
-# is always human; the host can be any registered species (rat, pig, mouse, ...).
+# Role-based expression programs (genes are bare *human* symbols; each species'
+# orthologous symbols are substituted per its ortholog map). Graft and host are
+# both free: human-in-rat, mouse-in-rat, pig-in-mouse, whatever the model is.
 _GRAFT_PROGRAM = {  # human graft cells
     "cardiomyocyte": ["NPPA", "NPPB", "VEGFA", "TGFBR1", "TGFBR2", "IGF1R"],
     "endothelial": ["VEGFA", "KDR", "FLT1", "DLL4", "JAG1", "EFNB2", "ANGPT1"],
@@ -43,22 +43,43 @@ _HOST_PROGRAM = {  # host cells (secrete the ligands that engage the graft's rec
 }
 
 
-def _program(host: str) -> dict:
-    """(species, cell_type) -> gene list, for human graft + the chosen host."""
-    prog = {("human", ct): genes for ct, genes in _GRAFT_PROGRAM.items()}
+def _program(host: str, graft: str = "human") -> dict:
+    """(species, cell_type) -> gene list, for the graft + host species."""
+    prog = {(graft, ct): genes for ct, genes in _GRAFT_PROGRAM.items()}
     prog.update({(host, ct): genes for ct, genes in _HOST_PROGRAM.items()})
     return prog
 
 
-def _composition(host: str) -> dict:
+def _composition(host: str, graft: str = "human") -> dict:
     return {
-        "graft": {"human": {"cardiomyocyte": 0.5, "endothelial": 0.2, "fibroblast": 0.2, "macrophage": 0.1}},
+        "graft": {graft: {"cardiomyocyte": 0.5, "endothelial": 0.2, "fibroblast": 0.2, "macrophage": 0.1}},
         "host": {host: {"cardiomyocyte": 0.5, "fibroblast": 0.2, "endothelial": 0.2, "macrophage": 0.1}},
         "border": {
-            "human": {"cardiomyocyte": 0.4, "endothelial": 0.3, "fibroblast": 0.2, "macrophage": 0.1},
+            graft: {"cardiomyocyte": 0.4, "endothelial": 0.3, "fibroblast": 0.2, "macrophage": 0.1},
             host: {"fibroblast": 0.4, "macrophage": 0.3, "endothelial": 0.2, "cardiomyocyte": 0.1},
         },
     }
+
+
+def _symbol_maps(species: list[str]) -> dict[str, dict]:
+    """``{species: {human_symbol: that species' symbol}}`` (human maps to itself)."""
+    out: dict[str, dict] = {}
+    targets = [s for s in dict.fromkeys(species) if s != "human"]
+    orth = load_orthologs(species=targets) if targets else None
+    for sp in dict.fromkeys(species):
+        if sp == "human":
+            out[sp] = _IdentityMap()
+        else:
+            sub = orth[orth.species == sp]
+            out[sp] = dict(zip(sub.human_symbol, sub.target_symbol))
+    return out
+
+
+class _IdentityMap(dict):
+    """Maps every human symbol to itself (the reference species)."""
+
+    def __missing__(self, key):
+        return key
 
 
 def _all_symbols() -> list[str]:
@@ -76,28 +97,31 @@ def make_synthetic(
     high: float = 4.0,
     base: float = 0.15,
     host: str = "rat",
+    graft: str = "human",
 ) -> ad.AnnData:
-    """Build a synthetic human-graft-in-``host`` xenograft AnnData.
+    """Build a synthetic ``graft``-in-``host`` xenograft AnnData.
 
-    ``host`` is any registered species (rat, pig, mouse, ...). Returns an AnnData
-    with ``.obs['species','cell_type','region']``, ``.obsm['spatial']`` and a
+    ``host`` and ``graft`` are any registered species (rat, pig, mouse, ...) and
+    neither has to be human -- ``make_synthetic(host="rat", graft="mouse")``
+    simulates a mouse tumour in a rat host. Returns an AnnData with
+    ``.obs['species','cell_type','region']``, ``.obsm['spatial']`` and a
     normalised (log1p CPM-like) two-species matrix.
     """
+    if host == graft:
+        raise ValueError(f"host and graft are both {host!r}; a xenograft needs two species.")
     rng = np.random.default_rng(seed)
     symbols = _all_symbols()
-    program = _program(host)
-    composition = _composition(host)
-    # Map human symbol -> host ortholog symbol so host features are named exactly
-    # as the cross-species database expects (e.g. ssc:VEGFA for pig).
-    orth = load_orthologs(species=[host])
-    h2t = dict(zip(orth.human_symbol, orth.target_symbol))
+    program = _program(host, graft)
+    composition = _composition(host, graft)
+    # Map human symbol -> each species' ortholog symbol so features are named
+    # exactly as the cross-species database expects (e.g. ssc:VEGFA for pig).
+    h2t = _symbol_maps([host, graft])
 
     def var_name(human_symbol: str, species: str) -> str:
-        sym = human_symbol if species == "human" else h2t[human_symbol]
-        return add_prefix(sym, species)
+        return add_prefix(h2t[species][human_symbol], species)
 
     # merged two-species feature space
-    var_names = [var_name(s, "human") for s in symbols] + [var_name(s, host) for s in symbols]
+    var_names = [var_name(s, graft) for s in symbols] + [var_name(s, host) for s in symbols]
     gene_idx = {g: i for i, g in enumerate(var_names)}
 
     # grid of spots
@@ -152,13 +176,13 @@ def make_synthetic(
     return adata
 
 
-def _abund(host: str) -> dict:
+def _abund(host: str, graft: str = "human") -> dict:
     """Base cell abundances (cells/spot) per region, cell-type keys species-encoded."""
     return {
-        "graft_core": {"human_cardiomyocyte": 3.0, "human_endothelial": 1.0,
-                       "human_fibroblast": 1.0, "human_macrophage": 0.3},
-        "graft_border": {"human_cardiomyocyte": 1.5, "human_endothelial": 1.0,
-                         "human_fibroblast": 1.0, "human_macrophage": 0.3,
+        "graft_core": {f"{graft}_cardiomyocyte": 3.0, f"{graft}_endothelial": 1.0,
+                       f"{graft}_fibroblast": 1.0, f"{graft}_macrophage": 0.3},
+        "graft_border": {f"{graft}_cardiomyocyte": 1.5, f"{graft}_endothelial": 1.0,
+                         f"{graft}_fibroblast": 1.0, f"{graft}_macrophage": 0.3,
                          f"{host}_fibroblast": 1.5, f"{host}_macrophage": 1.0,
                          f"{host}_endothelial": 0.7, f"{host}_cardiomyocyte": 0.5},
         "host_distal": {f"{host}_cardiomyocyte": 3.0, f"{host}_fibroblast": 1.0,
@@ -169,28 +193,30 @@ def _abund(host: str) -> dict:
 def make_synthetic_visium_v1(
     grid: int = 34, graft_radius: float = 8.0, border_width: float = 2.5,
     seed: int = 0, high: float = 5.0, base: float = 0.2, total_scale: float = 1.0,
-    dropout: float = 0.4, host: str = "rat",
+    dropout: float = 0.4, host: str = "rat", graft: str = "human",
 ):
-    """Simulate a Visium v1 human-graft-in-``host`` xenograft *before* deconvolution.
+    """Simulate a Visium v1 ``graft``-in-``host`` xenograft *before* deconvolution.
 
-    ``host`` is any registered species (rat, pig, mouse, ...). Returns
+    ``host`` and ``graft`` are any registered species (rat, pig, mouse, ...) and
+    neither has to be human. Returns
     ``(spot_adata, abundance, signature, celltype_species)`` where each spot's
     observed expression is a genuine mixture ``sum_c abundance*signature``
     (+ Poisson noise). Feed these to
     :func:`species_cpdb.preprocess.deconvolve_to_pseudocells`.
     """
+    if host == graft:
+        raise ValueError(f"host and graft are both {host!r}; a xenograft needs two species.")
     rng = np.random.default_rng(seed)
-    orth = load_orthologs(species=[host])
-    h2t = dict(zip(orth.human_symbol, orth.target_symbol))
-    program = _program(host)
-    abund = _abund(host)
+    h2t = _symbol_maps([host, graft])
+    program = _program(host, graft)
+    abund = _abund(host, graft)
 
     celltypes = sorted({ct for reg in abund.values() for ct in reg})
     celltype_species = {c: c.split("_", 1)[0] for c in celltypes}
 
     # build reference signature: cell-type x gene (species-appropriate symbols)
     def sym(gene, sp):
-        return gene if sp == "human" else h2t[gene]
+        return h2t[sp][gene]
 
     genes = set()
     for c in celltypes:

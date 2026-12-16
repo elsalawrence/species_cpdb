@@ -15,18 +15,27 @@ spatially feasible. Spatial data lets us gate predictions by proximity, and
 For the cross-species case there is no ground-truth interactome, so the tool
 **predicts** pairs from orthology and attaches an explicit confidence to each —
 it does not pretend to look them up. In the xenograft: do human graft cells talk
-to neighbouring rat host cells across the border, and via which L-R pairs?
+to neighbouring rat host cells across the border, and via which L-R pairs? Any
+pair of species works, human or not — a mouse tumour in a rat host is the same
+question.
 
 ## Species (any, not just rat)
 
-Human is the reference (CellPhoneDB is human); every other species is defined by
-its human ortholog map, so you pick which species to build for:
+Human is the *pivot*, not a required member. CellPhoneDB's curated interactome is
+human and orthologs are human→species, so human symbols are always how a gene is
+looked up — but the species you analyse are entirely your choice, and human need
+not be among them:
 
 ```python
 build_cross_species_db("data/cpdb", "data/xdb", species=["human", "mouse"])
-build_cross_species_db("data/cpdb", "data/xdb", species=["human", "pig"])
 build_cross_species_db("data/cpdb", "data/xdb", species=["human", "pig", "rhesus"])  # >2 is fine
+build_cross_species_db("data/cpdb", "data/xdb", species=["mouse", "rat"])   # no human at all
 ```
+
+That last one gives `mmu:Ccl2 → rno:Ccr2` and every other mouse/rat pair in both
+directions, with no `hsa:` rows anywhere — what you want for tumour or disease
+models run entirely in model organisms (a mouse tumour in a rat host, say).
+Human is added only if you list it or pass `include_human=True`.
 
 Registered species (`species_cpdb.SPECIES`, KEGG-style prefixes): human `hsa`,
 mouse `mmu`, rat `rno`, pig `ssc`, rhesus `mcc`, cynomolgus `mcf`, marmoset
@@ -43,6 +52,7 @@ default for `build-db`; just pick your species:
 
 ```bash
 species-cpdb build-db --cpdb-dir data/cpdb --species human pig --out data/xdb   # uses real orthologs
+species-cpdb build-db --cpdb-dir data/cpdb --species mouse rat --out data/mrdb  # no human
 ```
 
 To refresh it (Ensembl updates releases) or add a species, re-fetch once:
@@ -286,6 +296,16 @@ conservation (protein % identity) / ortholog quality of the *foreign*
 the foreign ligand". It rides along in `interaction_meta.csv` and is shown on
 the dotplots (marker edge); CellPhoneDB itself treats every row equally.
 
+How the two partners' scores combine depends on whether they share a species.
+Within one species (`rno:L - rno:R`) the two proteins coevolved, so the weaker
+one sets the score (`min`). Across two species (`mmu:L - rno:R`) each partner
+diverged from the curated human pair independently, so the scores multiply —
+mouse 0.9 × rat 0.8 = 0.72, deliberately more cautious than either alone. When
+one side *is* human its score is 1.0 and the product reduces to the other
+partner's score, so human↔X pairs are unaffected. Note that mouse-vs-rat
+identity is never measured directly, only each against human: it is a transitive
+estimate, flagged as `transitive` in `confidence_method`.
+
 ## Install
 
 ```bash
@@ -309,7 +329,9 @@ pseudo-cells, runs CellPhoneDB with spatial microenvironments, and writes
 stays offline). On the synthetic data the strongest cross-border
 hit is pig-fibroblast **TGFB1/TGFB2 → human TGFβ-receptor** — the fibrotic signal
 planted into the graft. Set `HOST` at the top of the script to `rat`, `mouse`,
-`rhesus`, … to switch host species.
+`rhesus`, … to switch host species. The simulators take a `graft=` species too,
+so `make_synthetic(host="rat", graft="mouse")` gives a mouse tumour in a rat
+host with no human in the picture.
 
 ## On your real data
 

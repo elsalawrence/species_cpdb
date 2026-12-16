@@ -1,14 +1,22 @@
 """Build a *cross-species* CellPhoneDB custom database.
 
-Given the curated human CellPhoneDB interactome and a human<->rat ortholog map,
-we emit a new CellPhoneDB database in which every gene/protein/complex is
+Given the curated human CellPhoneDB interactome and human->species ortholog
+maps, we emit a new CellPhoneDB database in which every gene/protein/complex is
 species-prefixed (see :mod:`species_cpdb._namespace`) and every human
-interaction ``A - B`` is expanded into up to four variants:
+interaction ``A - B`` is expanded into every ordered species pair. For
+``species=["human", "rat"]`` that is four variants:
 
     hsa:A - hsa:B     within human      (native, confidence 1.0)
     rno:A - rno:B     within rat        (assumed conserved if orthologs exist)
     rno:A - hsa:B     cross-species     (rat ligand  -> human receptor)
     hsa:A - rno:B     cross-species     (human ligand -> rat receptor)
+
+**Human need not be one of them.** It is the pivot the interactome and the
+ortholog tables are keyed on, but you choose the species you analyse:
+``species=["mouse", "rat"]`` emits ``mmu:A - rno:B`` and the other three
+model-organism variants with no ``hsa:`` rows at all. Any pair of registered
+species works, in both directions, which is what mixed-species tumour and
+disease models need.
 
 The cross-species variants are the whole point: they let CellPhoneDB test
 whether, across a graft border, a rat cell's ligand could engage a human
@@ -143,23 +151,38 @@ def _ns_complex(complex_name: str, species: str) -> str:
 class CrossSpeciesBuilder:
     """Expand the human CellPhoneDB db into an N-species db keyed by orthology.
 
-    ``species`` is the list of species to include (must contain ``"human"``, the
-    reference). For each human interaction ``A-B`` it emits every ``S1:A - S2:B``
-    variant across the requested species (within- and cross-species), each with a
-    confidence from the conservation of its non-human partners.
+    ``species`` is the list of species to include. For each human interaction
+    ``A-B`` it emits every ``S1:A - S2:B`` variant across the requested species
+    (within- and cross-species), each with a confidence from the conservation of
+    its substituted partners.
+
+    **Human is the pivot, not a required member.** The curated interactome is
+    human, and orthologs are human->species, so human symbols are always how a
+    gene is looked up. But the species you *analyse* need not include human:
+    ``species=["mouse", "rat"]`` gives a mouse/rat db with
+    ``mmu:Ccl2 - rno:Ccr2`` and friends, and no ``hsa:`` rows at all --
+    for tumour or disease work done entirely in model organisms. Pass
+    ``include_human=True`` to add human to whatever you asked for.
     """
 
     def __init__(self, ref: ReferenceDB, orthologs: pd.DataFrame, species: list[str] | None = None,
-                 confidence: ConfidenceModel | None = None):
+                 confidence: ConfidenceModel | None = None, include_human: bool = False):
         self.ref = ref
         self.confidence = confidence or get_confidence("orthology")
         self.ortho_by_species = ortholog_map(orthologs)
-        # species to build: human + whatever the ortholog table / request covers
+        # species to build: exactly what was asked for (human only if requested)
         if species is None:
             species = ["human"] + sorted(self.ortho_by_species)
-        if "human" not in species:
+        if include_human and "human" not in species:
             species = ["human"] + list(species)
         self.species = list(dict.fromkeys(species))  # dedupe, keep order
+        unknown = [s for s in self.species if s != "human" and s not in self.ortho_by_species]
+        if unknown:
+            raise ValueError(
+                f"no orthologs loaded for {unknown}; the ortholog table covers "
+                f"{sorted(self.ortho_by_species)}. Fetch them with "
+                "`species-cpdb fetch-orthologs --species " + " ".join(unknown) + "`."
+            )
         self._rows = {"gene": [], "protein": [], "complex": [], "interaction": []}
         self._seen = {"gene": set(), "protein": set(), "complex": set()}
         self._meta = []  # sidecar rows
@@ -328,7 +351,13 @@ class CrossSpeciesBuilder:
         keep_human_only
             Also emit the within-human interaction for rows that fail the above
             (useful for real runs; off keeps the demo focused on cross-species).
+            Requires human to be one of ``self.species``.
         """
+        if keep_human_only and "human" not in self.species:
+            raise ValueError(
+                "keep_human_only=True needs 'human' in species; this db was built "
+                f"for {self.species}. Add human (include_human=True) or turn it off."
+            )
         non_human = [s for s in self.species if s != "human"]
         for row in self.ref.interaction.itertuples(index=False):
             genes_a = self._partner_genes(row.partner_a)
@@ -358,14 +387,18 @@ class CrossSpeciesBuilder:
                         continue
                     ca, na = conf_a[s1]
                     cb, nb = conf_b[s2]
-                    conf = min(ca, cb)
                     cross = s1 != s2
+                    conf = self.confidence.combine(ca, cb, s1, s2)
                     if s1 == "human" and s2 == "human":
                         method = "native"
                     elif na == "native":
                         method = nb
                     elif nb == "native":
                         method = na
+                    elif cross:
+                        # neither partner is the reference: both diverged from the
+                        # human pair the interaction was curated in
+                        method = f"{na}|{nb}|transitive"
                     else:
                         method = f"{na}|{nb}"
                     self._add_interaction(row, s1, s2, conf, cross=cross, confidence_method=method)
@@ -441,11 +474,23 @@ def build_cross_species_db(
     confidence: str | ConfidenceModel = "orthology",
     interface_table: pd.DataFrame | None = None,
     orthologs_source: str = "seed",
+    include_human: bool = False,
 ) -> dict:
     """End-to-end: load reference + orthologs, expand, write, and zip the db.
 
     Parameters
     ----------
+    species
+        The species to build the db for -- **any** combination of registered
+        species, with or without human. ``["mouse", "rat"]`` gives a db in which
+        a mouse ligand can be tested against a rat receptor (and every other
+        ordered pair), with no human rows: what you want for tumour or disease
+        models run entirely in model organisms. Human is still the pivot the
+        interactome and the ortholog tables are keyed on, but it only appears in
+        the output if you ask for it.
+    include_human
+        Add human to ``species`` even if it isn't listed (default off: you get
+        exactly the species you asked for).
     confidence
         Which cross-species confidence model to use: ``"orthology"`` (default),
         ``"interface"`` (binding-residue conservation, falls back to orthology),
@@ -459,7 +504,9 @@ def build_cross_species_db(
     """
     from cellphonedb.utils import db_utils
 
-    species = list(dict.fromkeys(["human"] + list(species)))  # ensure human, dedupe
+    species = list(dict.fromkeys((["human"] if include_human else []) + list(species)))
+    if not species:
+        raise ValueError("species is empty; name at least one registered species.")
     ref = load_reference_db(cpdb_dir)
     if orthologs is None:
         orthologs = load_orthologs(species=[s for s in species if s != "human"], source=orthologs_source)
